@@ -1,0 +1,17 @@
+.venv/
+.cache/
+*.pem
+__pycache__/
+.pytest_cache/
+data/
+runs/
+
+.env
+.env.*
+.ssh/
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+*.safetensors
