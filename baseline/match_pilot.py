@@ -60,6 +60,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True, help="Contains the completed training runs.")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--arms", nargs="+", choices=("sft", "grpo", "self-sft"), default=["sft", "grpo"])
     parser.add_argument("--validation-data", type=Path, default=Path("data/gsm8k/validation.jsonl"))
     parser.add_argument("--validation-offset", type=int, default=0)
     parser.add_argument("--selection-size", type=positive_int, default=64)
@@ -78,15 +79,20 @@ def main() -> None:
         parser.error("--max-truncation-rate must be between 0 and 1")
     if args.validation_offset < 0:
         parser.error("--validation-offset must be nonnegative")
-    arms = ("sft", "grpo")
-    run_records = {name: read_json(args.run_dir / name / "run.json") for name in arms}
-    if len({record["train_sha256"] for record in run_records.values()}) != 1:
+    if len(set(args.arms)) != len(args.arms) or not {"sft", "grpo"}.issubset(args.arms):
+        parser.error("--arms must include sft and grpo exactly once")
+    run_records = {name: read_json(args.run_dir / name / "run.json") for name in args.arms}
+    if "self-sft" in run_records:
+        prompt_hashes = {record.get("train_prompt_sha256") for record in run_records.values()}
+        if len(prompt_hashes) != 1 or not next(iter(prompt_hashes)):
+            raise ValueError("The training runs must record the same ordered prompt/reference fingerprint.")
+    elif len({record["train_sha256"] for record in run_records.values()}) != 1:
         raise ValueError("The SFT and GRPO training splits differ.")
     if len({record["resolved_model_revision"] for record in run_records.values()}) != 1:
         raise ValueError("The training runs started from different checkpoints.")
     base_model = run_records["sft"]["args"].get("model", MODEL_ID)
     base_revision = run_records["sft"]["resolved_model_revision"]
-    candidates = {name: checkpoints(args.run_dir / name) for name in arms}
+    candidates = {name: checkpoints(args.run_dir / name) for name in args.arms}
     # JSONL records are separated by physical newlines. Questions may themselves
     # contain Unicode line separators that str.splitlines() treats as delimiters.
     validation_rows = load_rows(args.validation_data)
@@ -106,7 +112,7 @@ def main() -> None:
     write_jsonl(selection, validation_rows[start:selection_end])
     if not args.screen_only:
         write_jsonl(confirmation, validation_rows[selection_end:confirmation_end])
-    print(f"Screening {', '.join(arms)} from {args.run_dir} at validation offset {start}.")
+    print(f"Screening {', '.join(args.arms)} from {args.run_dir} at validation offset {start}.")
     common = [
         "--device", "cuda", "--dtype", args.dtype, "--batch-size", args.batch_size,
         "--math-max-new-tokens", args.completion_length,
@@ -120,14 +126,14 @@ def main() -> None:
         )
         return read_json(directory / "summary.json")
 
-    screen = {name: [] for name in arms}
+    screen = {name: [] for name in args.arms}
     screen["base"] = evaluate(base_model, selection, args.output_dir / "screen-base", "--skip-benchmarks")
     for name, entries in candidates.items():
         for step, path in entries:
             metrics = evaluate(path, selection, args.output_dir / f"screen-{name}-{step}", "--skip-benchmarks")
             screen[name].append({"step": step, "checkpoint": str(path), "gsm8k": metrics["gsm8k"]})
     tolerance = args.math_gap_pp / 100
-    selected = choose_checkpoints(screen, arms, tolerance, args.max_truncation_rate)
+    selected = choose_checkpoints(screen, args.arms, tolerance, args.max_truncation_rate)
     report = {
         "status": "awaiting_confirmation" if selected else "no_selection_match",
         "config": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
@@ -153,11 +159,11 @@ def main() -> None:
             entry["checkpoint"], confirmation, args.output_dir / f"confirm-{name}",
             *benchmark_args, "--base-summary", base_output / "summary.json",
         )
-    math_scores = [final[name]["gsm8k"]["accuracy"] for name in arms]
+    math_scores = [final[name]["gsm8k"]["accuracy"] for name in args.arms]
     minimum_accuracy = min(math_scores)
     gap = max(math_scores) - minimum_accuracy
     completion_health = all(
-        final[name]["gsm8k"]["truncation_rate"] <= args.max_truncation_rate for name in arms
+        final[name]["gsm8k"]["truncation_rate"] <= args.max_truncation_rate for name in args.arms
     )
     matched = gap <= tolerance and completion_health and minimum_accuracy > 0
     improved = minimum_accuracy > final["base"]["gsm8k"]["accuracy"]
@@ -167,7 +173,8 @@ def main() -> None:
         math_gap_pp=gap * 100,
         all_improved_over_base=improved,
     )
-    report["both_improved_over_base"] = improved
+    if len(args.arms) == 2:
+        report["both_improved_over_base"] = improved
     write_json(summary, report)
     print(f"Pilot comparison saved to {summary}")
 

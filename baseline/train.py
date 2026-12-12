@@ -12,6 +12,7 @@ from pathlib import Path
 
 from baseline import MODEL_ID, MODEL_REVISION
 from baseline.data import grade, load_rows
+from baseline.reward_noise import RewardNoiseAudit
 
 
 def correctness_reward(completions: list[list[dict]], answer: list[str], **_) -> list[float]:
@@ -44,6 +45,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=positive_int, default=4)
     parser.add_argument("--gradient-accumulation-steps", type=positive_int, default=4)
     parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--replay-manifest", type=Path)
     parser.add_argument("--warmup-steps", type=int, help="Override the step-based warmup.")
     parser.add_argument("--save-steps", type=positive_int, default=10)
     parser.add_argument("--checkpoint-limit", type=positive_int, default=2)
@@ -51,6 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--completion-length", type=positive_int, default=512)
     parser.add_argument("--max-sequence-length", type=positive_int, default=1024)
     parser.add_argument("--generations", type=positive_int, default=4)
+    parser.add_argument("--reward-noise-probability", type=float, default=0.0)
     args = parser.parse_args()
     if args.model == MODEL_ID and args.model_revision is None:
         args.model_revision = MODEL_REVISION
@@ -58,6 +61,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--learning-rate must be a positive, finite value")
     if args.warmup_steps is not None and not 0 <= args.warmup_steps < args.max_steps:
         parser.error("--warmup-steps must be between zero and max steps minus one")
+    if not 0 <= args.reward_noise_probability <= 1:
+        parser.error("--reward-noise-probability must be between zero and one")
+    if args.method != "grpo" and args.reward_noise_probability:
+        parser.error("--reward-noise-probability is available only for GRPO")
+    if args.replay_manifest is not None and args.method != "sft":
+        parser.error("--replay-manifest is available only for SFT")
     if args.method == "grpo":
         if args.generations < 2:
             parser.error("GRPO requires at least two completions per group")
@@ -122,6 +131,7 @@ def main() -> None:
         json.dump(record, run_file, indent=2, default=str)
         run_file.write("\n")
 
+    reward_audit = None
     started = time.perf_counter()
     try:
         set_seed(args.seed)
@@ -163,9 +173,27 @@ def main() -> None:
         if args.method == "sft":
             examples = [{"prompt": row["prompt"], "completion": row["completion"]} for row in rows]
             config = SFTConfig(**common, completion_only_loss=True, packing=False, max_length=None)
-            trainer = SFTTrainer(
+            if args.replay_manifest is None:
+                trainer_type, trainer_extras = SFTTrainer, {}
+            else:
+                from baseline.replay import AuditedReplayTrainer
+
+                manifest = json.loads(args.replay_manifest.read_text(encoding="utf-8"))
+                if (
+                    manifest["replay_train_sha256"] != record["train_sha256"]
+                    or manifest["seed"] != args.seed
+                    or manifest["optimizer_steps"] != args.max_steps
+                    or manifest["examples_per_step"] != args.batch_size * args.gradient_accumulation_steps
+                ):
+                    raise ValueError("Replay data and training settings must match the mixture manifest.")
+                for i, (example, row) in enumerate(zip(examples, rows, strict=True)):
+                    example["replay_index"] = i
+                    example["replay_general"] = row.get("replay_source") == "general"
+                trainer_type = AuditedReplayTrainer
+                trainer_extras = {"replay_manifest": manifest}
+            trainer = trainer_type(
                 model=model, args=config, train_dataset=Dataset.from_list(examples),
-                processing_class=tokenizer,
+                processing_class=tokenizer, **trainer_extras,
             )
             # The full worked solution, including its final answer, must survive preprocessing.
             longest = max(len(ids) for ids in trainer.train_dataset["input_ids"])
@@ -180,9 +208,16 @@ def main() -> None:
                     f"A rendered training example is {longest} tokens, but the model supports {context_length}."
                 )
         else:
-            dataset = Dataset.from_list(
-                [{"prompt": row["prompt"], "answer": row["answer"]} for row in rows]
-            )
+            reward = correctness_reward
+            data = [{"prompt": row["prompt"], "answer": row["answer"]} for row in rows]
+            if args.reward_noise_probability:
+                reward_audit = RewardNoiseAudit(
+                    correctness_reward, args.output_dir, args.reward_noise_probability, args.seed, args.generations,
+                )
+                reward = reward_audit.correctness_reward
+                for example, row in zip(data, rows, strict=True):
+                    example["prompt_id"] = row["id"]
+            dataset = Dataset.from_list(data)
             config = GRPOConfig(
                 **common,
                 beta=0.0,
@@ -201,7 +236,7 @@ def main() -> None:
             )
             trainer = GRPOTrainer(
                 model=model, args=config, train_dataset=dataset, processing_class=tokenizer,
-                reward_funcs=correctness_reward,
+                reward_funcs=reward,
             )
         record["trainer"] = config.to_dict()
         write_run_record(args.output_dir, record)
@@ -210,6 +245,11 @@ def main() -> None:
         result = trainer.train()
         trainer.save_model(str(args.output_dir / "final"))
         trainer.save_state()
+        if args.replay_manifest is not None:
+            record["replay"] = trainer.realized()
+            (args.output_dir / "replay_realized.json").write_text(
+                json.dumps(record["replay"], indent=2) + "\n", encoding="utf-8"
+            )
         record["status"] = "complete"
         record["metrics"] = result.metrics
         record["optimizer_steps"] = result.global_step
@@ -220,6 +260,8 @@ def main() -> None:
         record["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
+        if reward_audit is not None:
+            record["reward_noise"] = reward_audit.summary()
         record["wall_seconds"] = time.perf_counter() - started
         write_run_record(args.output_dir, record)
 
