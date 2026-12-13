@@ -1,0 +1,65 @@
+{
+  "training_seed": 42,
+  "source_model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "gsm8k_split": "test",
+  "gsm8k_match_tolerance_pp": 2,
+  "gsm8k_matched": false,
+  "grpo_minus_sft_gsm8k_pp": 6.520090978013647,
+  "retention_benchmark_split": "final",
+  "retention_items_per_benchmark": 256,
+  "grpo_minus_sft_retention_pp": 0.0,
+  "grpo_minus_sft_retention_95pct_ci_pp": [
+    -1.8229166666666667,
+    1.8229166666666667
+  ],
+  "bootstrap_method": "paired percentile bootstrap, item resampling within each fixed benchmark, equal-weight macro",
+  "bootstrap_draws": 50000,
+  "models": {
+    "base": {
+      "checkpoint_step": 0,
+      "gsm8k": {
+        "correct": 425,
+        "n": 1319,
+        "parsed": 945,
+        "truncated": 46
+      },
+      "retention_correct": {
+        "hellaswag": 138,
+        "winogrande": 147,
+        "ifeval": 70
+      },
+      "macro_forgetting_pp": 0.0
+    },
+    "sft": {
+      "checkpoint_step": 12,
+      "gsm8k": {
+        "correct": 434,
+        "n": 1319,
+        "parsed": 1290,
+        "truncated": 5
+      },
+      "retention_correct": {
+        "hellaswag": 140,
+        "winogrande": 146,
+        "ifeval": 66
+      },
+      "macro_forgetting_pp": 0.390625
+    },
+    "grpo": {
+      "checkpoint_step": 8,
+      "gsm8k": {
+        "correct": 520,
+        "n": 1319,
+        "parsed": 1084,
+        "truncated": 52
+      },
+      "retention_correct": {
+        "hellaswag": 138,
+        "winogrande": 148,
+        "ifeval": 66
+      },
+      "macro_forgetting_pp": 0.390625
+    }
+  }
+}
