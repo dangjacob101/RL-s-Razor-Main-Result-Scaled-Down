@@ -185,7 +185,8 @@ def evaluate_retention(model, tokenizer, tasks: dict, manifest: dict, args: argp
         output = simple_evaluate(
             model=wrapper,
             tasks=[tasks[name] for name in names],
-            samples={name: selected[name] for name in names},
+            # lm-eval 0.4.11 scores in source order but labels rows in request order.
+            samples={name: sorted(selected[name]) for name in names},
             num_fewshot=0,
             log_samples=True,
             bootstrap_iters=0,
@@ -203,6 +204,8 @@ def evaluate_retention(model, tokenizer, tasks: dict, manifest: dict, args: argp
             actual_ids = [sample["doc_id"] for sample in samples]
             if sorted(actual_ids) != sorted(selected[name]):
                 raise RuntimeError(f"{name} evaluation rows did not match the selected panel.")
+            samples_by_id = dict(zip(actual_ids, samples, strict=True))
+            ordered_samples = [samples_by_id[item_id] for item_id in selected[name]]
             results[name] = {
                 "metric": metric,
                 "accuracy": float(output["results"][name][score_key]),
@@ -211,12 +214,13 @@ def evaluate_retention(model, tokenizer, tasks: dict, manifest: dict, args: argp
             items[name] = [
                 {
                     "id": sample["doc_id"],
+                    "harness_id": sample["doc_id"],
                     "doc_hash": sample["doc_hash"],
                     "target": sample["target"],
                     "predictions": sample["filtered_resps"],
                     "score": float(sample[metric]),
                 }
-                for sample in samples
+                for sample in ordered_samples
             ]
     protocol = {
         "source_sha256": digest_json(manifest),

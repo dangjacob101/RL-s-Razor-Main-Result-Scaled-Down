@@ -199,7 +199,12 @@ def benchmark_items(folder: Path, report: dict, limit: int) -> dict:
             or not math.isclose(task_score["accuracy"], mean(row["score"] for row in rows))
         ):
             raise ValueError(f"{task} scores, revision, or item IDs differ from the shared panel at {folder}.")
-        observed[task] = sorted((row["id"], row["doc_hash"]) for row in rows)
+        # Recover source IDs for exports made before the evaluator sorted harness requests.
+        legacy_ids = dict(zip(panel[task], sorted(panel[task]), strict=True))
+        observed[task] = sorted(
+            (row["id"] if "harness_id" in row else legacy_ids[row["id"]], row["doc_hash"])
+            for row in rows
+        )
     return observed
 
 
